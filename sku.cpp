@@ -11,6 +11,15 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <vector>
+#include <unistd.h>
+#include <arpa/inet.h>
+#include <cerrno>
+#include <sys/socket.h>
+#include <csignal>
+#include <mutex>
+#include <netinet/in.h>
+#include <thread>
 
 using namespace std;
 
@@ -127,6 +136,16 @@ const uint32_t CATALOG_ENTRY_SIZE = TABLE_NAME_SIZE + TABLE_ROOT_PAGE_SIZE;
 const uint32_t CATALOG_MAX_TABLES = 
   (PAGE_SIZE - CATALOG_HEADER_SIZE) / CATALOG_ENTRY_SIZE; // 113 tables
 
+// wire protocol constants
+const uint8_t REQ_QUERY = 0x01;
+const uint8_t REQ_PING = 0x02;
+const uint8_t REQ_DISCONNECT = 0x03;
+
+const uint8_t RES_OK = 0x00;
+const uint8_t RES_ERROR = 0x01;
+
+const uint32_t MAX_WIRE_PAYLOAD_SIZE = 1024 * 1024; // 1 MB
+
 
 // ============================================================================
 // 1. CATALOG PAGE VIEW: Wraps page 0 to store (tableName -> rootPageNum)
@@ -202,6 +221,28 @@ struct Statement {
   Row row_to_insert;
 };
 
+struct QueryResult {
+  bool ok = true;
+  string message = "";
+  uint32_t rowsAffected = 0;
+  vector<Row> rows;
+
+  static QueryResult success (const string &msg, uint32_t affected = 0) {
+    QueryResult res;
+    res.ok = true;
+    res.message = msg;
+    res.rowsAffected = affected;
+    return res;
+  }
+
+  static QueryResult error(const string &msg) {
+    QueryResult res;
+    res.ok = false;
+    res.message = msg;
+    return res;
+  }
+};
+
 // ============================================================================
 // 2. PAGER: Owns the disk file and 4KB memory pages (RAII)
 // ============================================================================
@@ -255,6 +296,20 @@ public:
         pages[i] = nullptr;
       }
     }
+  }
+
+  void flushAll() {
+    for(uint32_t i = 0; i < numPages; i++) {
+      if(pages[i] != nullptr) {
+        flush(i);
+      }
+    }
+
+    // push user-space buffer(heap) -> OS kernel page cache
+    fflush(fileDescriptor);
+
+    // push OS kernel page cache -> physical storage device
+    fsync(fileno(fileDescriptor));
   }
 
   uint8_t *getPage(uint32_t pageNum) {
@@ -1049,6 +1104,10 @@ class Database {
       return it->second;
     }
 
+    void flush() {
+      pager->flushAll();
+    }
+
     bool createTable(const string &name) {
       if(tables.find(name) != tables.end()) {
         return false; // duplicate table name
@@ -1086,6 +1145,138 @@ class Database {
       }
     }
 };
+
+
+// Stream I/O Helpers
+bool readExact(int fd, void *buffer, size_t numBytes) {
+  uint8_t *ptr = static_cast<uint8_t *>(buffer);
+  size_t totalRead = 0;
+
+  while(totalRead < numBytes) {
+    ssize_t bytesRead = recv(fd, ptr + totalRead, numBytes - totalRead, 0);
+    if(bytesRead == 0) {
+      return false; // client closed the connection cleanly (EOF)
+    }
+
+    if(bytesRead < 0) {
+      if(errno == EINTR) {
+        continue; // interrupt signal, safe to retry
+      }
+      return false; // socket error
+    }
+    totalRead += static_cast<size_t>(bytesRead);
+  }
+  return true;
+}
+
+bool writeExact(int fd, const void *buffer, size_t numBytes) {
+  const uint8_t *ptr = static_cast<const uint8_t *>(buffer);
+  size_t totalWritten = 0;
+
+  while(totalWritten < numBytes) {
+    ssize_t bytesWritten = send(fd, ptr + totalWritten, numBytes - totalWritten, MSG_NOSIGNAL);
+    if(bytesWritten == 0) {
+      return false; // client closed the connection cleanly (EOF)
+    }
+
+    if(bytesWritten < 0) {
+      if(errno == EINTR) {
+        continue; // interrupt signal, safe to retry
+      }
+      return false; // socket error
+    }
+    totalWritten += static_cast<size_t>(bytesWritten);
+  }
+  return true;
+}
+
+class WireWriter {
+  private:
+    vector<uint8_t> buffer;
+
+  public:
+    void writeUint8(uint8_t val) {
+      buffer.push_back(val);
+    }
+
+    void writeUint32(uint32_t val) {
+      uint32_t netVal = htonl(val); // Host -> Big-Endian
+      const uint8_t *bytes = reinterpret_cast<const uint8_t *>(&netVal);
+      buffer.insert(buffer.end(), bytes, bytes + sizeof(uint32_t));
+    }
+
+    void writeBytes(const void *data, size_t len) {
+      const uint8_t *bytes = static_cast<const uint8_t *>(data);
+      buffer.insert(buffer.end(), bytes, bytes + len);
+    }
+
+    void writeString(const string &str) {
+      writeUint32(static_cast<uint32_t>(str.size()));
+      writeBytes(str.data(), str.size());
+    }
+
+    const uint8_t *data() const { return buffer.data(); }
+    size_t size() const { return buffer.size(); }
+};
+
+bool recvRequest(int clientFd, uint8_t &msgType, string &payload) {
+  // Read 1-byte msg type
+  if(!readExact(clientFd, &msgType, sizeof(uint8_t))) {
+    return false;
+  }
+
+  // Read 4-byte Big-Endian payload length
+  uint32_t netLen = 0;
+  if(!readExact(clientFd, &netLen, sizeof(uint32_t))) {
+    return false;
+  }
+
+  uint32_t payloadLen = ntohl(netLen); // Big-Endian -> Host
+
+  // Reject absurdly large frames
+  if(payloadLen > MAX_WIRE_PAYLOAD_SIZE) {
+    return false;
+  }
+
+  // Read the exact payload bytes
+  payload.resize(payloadLen);
+  if(payloadLen > 0) {
+    if(!readExact(clientFd, &payload[0], payloadLen)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+bool sendResponse(int clientFd, const QueryResult &result) {
+  WireWriter body;
+
+  if(!result.ok) {
+    body.writeString(result.message);
+  } else {
+    body.writeUint32(result.rowsAffected);
+    body.writeString(result.message);
+    body.writeUint32(static_cast<uint32_t>(result.rows.size()));
+  }
+
+  for(const Row &row : result.rows) {
+    body.writeUint32(row.id);
+
+    size_t userLen = strnlen(row.username, COLUMN_USERNAME_SIZE);
+    size_t emailLen = strnlen(row.email, COLUMN_EMAIL_SIZE);
+    body.writeString(string(row.username, userLen));
+    body.writeString(string(row.email, emailLen));
+  }
+
+  // Wrapping body in 5-byte envelope
+  WireWriter frame;
+  frame.writeUint8(result.ok ? RES_OK : RES_ERROR);
+  frame.writeUint32(static_cast<uint32_t>(body.size()));
+  frame.writeBytes(body.data(), body.size());
+
+  return writeExact(clientFd, frame.data(), frame.size());
+}
 
 
 // ============================================================================
@@ -1204,7 +1395,7 @@ PrepareResult prepareStatement(string inputBuffer, Statement *statement) {
   return PrepareResult::PREPARE_UNRECOGNIZED_STATEMENT;
 }
 
-ExecuteResult executeInsert(Statement *statement, Table *table) {
+QueryResult executeInsert(Statement *statement, Table *table) {
   Row &rowToInsert = statement->row_to_insert;
   uint32_t keyToInsert = rowToInsert.id;
   Cursor cursor = table->find(keyToInsert);
@@ -1212,32 +1403,33 @@ ExecuteResult executeInsert(Statement *statement, Table *table) {
   LeafNode node(table->pager->getPage(cursor.pageNum));
   if (cursor.cellNum < node.numCells()) {
     if (node.key(cursor.cellNum) == keyToInsert) {
-      return ExecuteResult::EXECUTE_DUPLICATE_KEY;
+      return QueryResult::error("Error: Duplicate key.");
     }
   }
 
   cursor.insert(keyToInsert, rowToInsert);
-  cout << "\nInserted 1 row succesfully!" << endl;
-  return ExecuteResult::EXECUTE_SUCCESS;
+  return QueryResult::success("Inserted 1 row successfully!", 1);
 }
 
-ExecuteResult executeSelect(Statement *statement, Table *table) {
+QueryResult executeSelect(Statement *statement, Table *table) {
+  QueryResult res;
+  res.ok = true;
+  
   Cursor cursor = table->start();
   Row row;
-  uint32_t count = 0;
 
-  cout << endl;
   while (!cursor.endOfTable) {
     row.deserialize(cursor.value());
-    row.print();
+    res.rows.push_back(row);
     cursor.advance();
-    count++;
   }
-  cout << "\n" << count << " rows projected!" << endl;
-  return ExecuteResult::EXECUTE_SUCCESS;
+
+  res.message = to_string(res.rows.size()) + " rows projected!";
+
+  return res;
 }
 
-ExecuteResult executeUpdate(Statement *statement, Table *table) {
+QueryResult executeUpdate(Statement *statement, Table *table) {
   Row &rowToUpdate = statement->row_to_insert;
   uint32_t keyToUpdate = rowToUpdate.id;
 
@@ -1246,14 +1438,13 @@ ExecuteResult executeUpdate(Statement *statement, Table *table) {
 
   if(cursor.cellNum < node.numCells() && node.key(cursor.cellNum) == keyToUpdate) {
     rowToUpdate.serialize(cursor.value());
-    cout << "\nUpdated 1 row successfully!" << endl;
-    return ExecuteResult::EXECUTE_SUCCESS;
+    return QueryResult::success("Updated 1 row successfully!", 1);
   }
 
-  return ExecuteResult::EXECUTE_KEY_NOT_FOUND;
+  return QueryResult::error("Error: Key not found.");
 }
 
-ExecuteResult executeDelete(Statement *statement, Table *table) {
+QueryResult executeDelete(Statement *statement, Table *table) {
 
   uint32_t keyToDelete = statement->row_to_insert.id;
 
@@ -1262,39 +1453,215 @@ ExecuteResult executeDelete(Statement *statement, Table *table) {
 
   if(cursor.cellNum < node.numCells() && node.key(cursor.cellNum) == keyToDelete) {
     cursor.erase();
-    cout << "\nDeleted 1 row successfully!" << endl;
-    return ExecuteResult::EXECUTE_SUCCESS;
+    return QueryResult::success("Deleted 1 row successfully!", 1);
   }
 
-  return ExecuteResult::EXECUTE_KEY_NOT_FOUND;
+  return QueryResult::error("Error: Key not found.");
 }
 
-ExecuteResult executeStatement(Statement *statement, Database *db) {
-  if(statement->type == StatementType::STATEMENT_CREATE_TABLE) {
-    if(!db->createTable(statement->tableName)) {
-      return ExecuteResult::EXECUTE_TABLE_ALREADY_EXISTS;
-    }
-    cout << "\nTable '" << statement->tableName << "' created successfully!"
-         << endl;
-    return ExecuteResult::EXECUTE_SUCCESS;
+QueryResult executeQuery(const string &inputBuffer, Database *db) {
+  Statement statement;
+  switch (prepareStatement(inputBuffer, &statement)) {
+  case PrepareResult::PREPARE_SUCCESS:
+    break;
+  case PrepareResult::PREPARE_NEGATIVE_ID:
+    return QueryResult::error("Error: ID must be positive.");
+  case PrepareResult::PREPARE_STRING_TOO_LONG:
+    return QueryResult::error("Error: String is too long.");
+  case PrepareResult::PREPARE_SYNTAX_ERROR:
+    return QueryResult::error("Error: Syntax error. Could not parse statement.");
+  case PrepareResult::PREPARE_UNRECOGNIZED_STATEMENT:
+    return QueryResult::error("Error: Unrecognized keyword at start of '" +
+                              inputBuffer + "'.");
   }
 
-  Table *table = db->getTable(statement->tableName);
-  if(table == nullptr) {
-    return ExecuteResult::EXECUTE_TABLE_NOT_FOUND;
+  if(statement.type == StatementType::STATEMENT_CREATE_TABLE) {
+    if(!db->createTable(statement.tableName)) {
+      return QueryResult::error("Error: Table '" + statement.tableName + 
+                                "' already exists.");
+    }
+    db->flush(); // Persist page 0 catalog + new root page immediately
+    return QueryResult::success("Table '" + statement.tableName + 
+                               "' created successfully!", 0);
   }
-  switch (statement->type) {
+
+  Table *table = db->getTable(statement.tableName);
+  if (table == nullptr) {
+    return QueryResult::error("Error: Table '" + statement.tableName +
+                              "' not found.");
+  }
+
+  QueryResult result;
+  bool isWrite = false;
+
+  switch (statement.type) {
   case StatementType::STATEMENT_INSERT:
-    return executeInsert(statement, table);
+    result = executeInsert(&statement, table);
+    isWrite = true;
+    break;
   case StatementType::STATEMENT_SELECT:
-    return executeSelect(statement, table);
+    result = executeSelect(&statement, table);
+    break;
   case StatementType::STATEMENT_UPDATE:
-    return executeUpdate(statement, table);
+    result = executeUpdate(&statement, table);
+    isWrite = true;
+    break;
   case StatementType::STATEMENT_DELETE:
-    return executeDelete(statement, table);
+    result = executeDelete(&statement, table);
+    isWrite = true;
+    break;
   default:
-    return ExecuteResult::EXECUTE_UNSUPPORTED_COMMAND;
+    return QueryResult::error("Error: Unsupported command.");
   }
+
+  // Persist every successful mutation immediately for server crash-safety
+  if (isWrite && result.ok) {
+    db->flush();
+  }
+
+  return result;
+}
+
+// ============================================================================
+// SERVER CONCURRENCY & GRACEFUL SHUTDOWN STATE
+// ============================================================================
+volatile sig_atomic_t g_stopServer = 0;
+mutex g_dbMutex;
+bool g_dbClosed = false;
+
+// Async-signal-safe handler: ONLY flips an atomic flag, never calls cout/delete!
+void handleSigint(int /*signum*/) {
+  g_stopServer = 1;
+}
+
+void handleClient(int clientFd, Database *db) {
+  uint8_t msgType = 0;
+  string payload;
+
+  while(!g_stopServer) {
+    // read the next framed request
+    if(!recvRequest(clientFd, msgType, payload)) {
+      break; // client dc'ed or sent bad frame
+    }
+
+    if(msgType == REQ_DISCONNECT) {
+      sendResponse(clientFd, QueryResult::success("Goodbye", 0));
+      break;
+    }
+
+    if(msgType == REQ_PING) {
+      if(!sendResponse(clientFd, QueryResult::success("PONG", 0))) {
+        break;
+      }
+      continue;
+    }
+
+    if(msgType == REQ_QUERY) {
+      QueryResult result;
+      {
+        // acquire lock (only while touching DB / B+ Tree/ Pager)
+        lock_guard<mutex> lock(g_dbMutex);
+        if(g_dbClosed) {
+          break;
+        }
+
+        result = executeQuery(payload, db);
+      }
+
+      if(!sendResponse(clientFd, result)) {
+        break;
+      }
+    } else {
+      if(sendResponse(clientFd, QueryResult::error("Error: Unknown request type."))) {
+        break;
+      }
+    }
+
+  }
+
+  // closes the client fd
+  close(clientFd);
+}
+
+
+void runServer(Database *db, int port) {
+  // install SIGINT hanlder 
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = handleSigint;
+  sa.sa_flags = 0;
+  sigaction(SIGINT, &sa, nullptr);
+
+  // create IPv4 TCP socket
+  int serverFd = socket(AF_INET, SOCK_STREAM, 0);
+  if (serverFd < 0) {
+    perror("socket failed");
+    exit(EXIT_FAILURE);
+  }
+
+  // allow port reuse on server restart
+  int opt = 1;
+  if (setsockopt(serverFd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
+    perror("setsockopt failed");
+    close(serverFd);
+    exit(EXIT_FAILURE);
+  }
+
+  // 4. Bind to 0.0.0.0:<port>
+  sockaddr_in address;
+  memset(&address, 0, sizeof(address));
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = INADDR_ANY;
+  address.sin_port = htons(static_cast<uint16_t>(port));
+
+  if (bind(serverFd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) <
+      0) {
+    perror("bind failed");
+    close(serverFd);
+    exit(EXIT_FAILURE);
+  }
+
+  // 5. Start listening (backlog of 64 pending connections)
+  if (listen(serverFd, 64) < 0) {
+    perror("listen failed");
+    close(serverFd);
+    exit(EXIT_FAILURE);
+  }
+
+  cout << "skuDB server listening on 0.0.0.0:" << port
+       << " (Press Ctrl+C to stop)" << endl;
+
+  // 6. Accept loop
+  while (!g_stopServer) {
+    sockaddr_in clientAddr;
+    socklen_t clientLen = sizeof(clientAddr);
+    int clientFd =
+        accept(serverFd, reinterpret_cast<sockaddr *>(&clientAddr), &clientLen);
+
+    if (clientFd < 0) {
+      if (errno == EINTR) {
+        continue; // Woken up by SIGINT; loop condition will now exit cleanly
+      }
+      perror("accept failed");
+      continue;
+    }
+
+    // Spawn a dedicated thread for this client connection
+    thread(handleClient, clientFd, db).detach();
+  }
+
+  // 7. Graceful shutdown
+  cout << "\nShutting down skuDB server..." << endl;
+  close(serverFd);
+
+  {
+    lock_guard<mutex> lock(g_dbMutex);
+    g_dbClosed = true;
+    db->flush();
+    delete db;
+  }
+
+  cout << "Database flushed and closed cleanly." << endl;
 }
 
 // ============================================================================
@@ -1302,12 +1669,22 @@ ExecuteResult executeStatement(Statement *statement, Database *db) {
 // ============================================================================
 int main(int argc, char *argv[]) {
   if (argc < 2) {
-    cerr << "Must supply a database filename\n";
+    cerr << "Usage:\n"
+         << "  REPL mode:   " << argv[0] << " <db_file>\n"
+         << "  Server mode: " << argv[0] << " <db_file> --server <port>\n";
     exit(EXIT_FAILURE);
   }
 
   const char *filename = argv[1];
   Database*db = new Database(filename);
+
+  // check for server mode
+  if (argc >= 4 && string(argv[2]) == "--server") {
+    int port = stoi(argv[3]);
+    runServer(db, port);
+    return 0;
+  }
+
   string inputBuffer = "";
 
   while (true) {
@@ -1328,46 +1705,16 @@ int main(int argc, char *argv[]) {
       }
     }
 
-    Statement statement;
-    switch (prepareStatement(inputBuffer, &statement)) {
-    case (PrepareResult::PREPARE_SUCCESS):
-      break;
-    case (PrepareResult::PREPARE_STRING_TOO_LONG):
-      cout << "\nString is too long." << endl;
-      continue;
-    case (PrepareResult::PREPARE_NEGATIVE_ID):
-      cout << "\nID must be positive." << endl;
-      continue;
-    case (PrepareResult::PREPARE_SYNTAX_ERROR):
-      cout << "\nSyntax error. Could not parse statement." << endl;
-      continue;
-    case (PrepareResult::PREPARE_UNRECOGNIZED_STATEMENT):
-      cout << "\nUnrecognized keyword at the start of '" << inputBuffer << "'"
-           << endl;
-      continue;
-    }
-
-    switch (executeStatement(&statement, db)) {
-    case ExecuteResult::EXECUTE_SUCCESS:
-      break;
-    case ExecuteResult::EXECUTE_DUPLICATE_KEY:
-      cout << "\nError: Duplicate key.\n";
-      break;
-    case ExecuteResult::EXECUTE_TABLE_FULL:
-      cout << "\nError: Table full! Meow\n";
-      break;
-    case ExecuteResult::EXECUTE_UNSUPPORTED_COMMAND:
-      cout << "\nError: Unsupported command.\n";
-      break;
-    case ExecuteResult::EXECUTE_KEY_NOT_FOUND:
-      cout << "\nError: Key not found.\n";
-      break;
-    case ExecuteResult::EXECUTE_TABLE_NOT_FOUND:
-      cout << "\nError: Table '" << statement.tableName << "' not found.\n";
-      break;
-    case ExecuteResult::EXECUTE_TABLE_ALREADY_EXISTS:
-      cout << "\nError: Table '" << statement.tableName << "' already exists.\n";
-      break;
+    QueryResult result = executeQuery(inputBuffer, db);
+    if(result.ok) {
+      for(const Row &row : result.rows) {
+        row.print();
+      }
+      if(!result.message.empty()) {
+        cout << "\n" << result.message << endl;
+      }
+    } else {
+      cout << "\n" << result.message << endl;
     }
   }
 }
