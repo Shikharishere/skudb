@@ -26,6 +26,6 @@ Currently, skuDB only supports SELECT and INSERT statements.
 As of now, users can only work with one table and that too with a pre-defined schema. 
 So, in future I want to add features like:
 - [x] Support for UPDATE and DELETE statements. 
-- [ ] Ability to work with multiple tables
+- [x] Ability to work with multiple tables
 
 Peace!
