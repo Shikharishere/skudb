@@ -10,6 +10,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 
 using namespace std;
 
@@ -21,7 +22,9 @@ enum class ExecuteResult {
   EXECUTE_SUCCESS,
   EXECUTE_DUPLICATE_KEY,
   EXECUTE_UNSUPPORTED_COMMAND,
-  EXECUTE_KEY_NOT_FOUND
+  EXECUTE_KEY_NOT_FOUND,
+  EXECUTE_TABLE_NOT_FOUND,
+  EXECUTE_TABLE_ALREADY_EXISTS
 };
 
 enum class MetaCommandResult {
@@ -37,7 +40,13 @@ enum class PrepareResult {
   PREPARE_NEGATIVE_ID
 };
 
-enum class StatementType { STATEMENT_INSERT, STATEMENT_SELECT, STATEMENT_UPDATE, STATEMENT_DELETE };
+enum class StatementType { 
+  STATEMENT_INSERT, 
+  STATEMENT_SELECT, 
+  STATEMENT_UPDATE, 
+  STATEMENT_DELETE,
+  STATEMENT_CREATE_TABLE
+};
 
 enum class NodeType : uint8_t { NODE_INTERNAL, NODE_LEAF };
 
@@ -53,7 +62,7 @@ const uint32_t EMAIL_OFFSET = USERNAME_OFFSET + USERNAME_SIZE;
 const uint32_t ROW_SIZE = ID_SIZE + USERNAME_SIZE + EMAIL_SIZE;
 
 const uint32_t PAGE_SIZE = 4096;
-const uint32_t TABLE_MAX_PAGES = 100;
+const uint32_t TABLE_MAX_PAGES = 1000;
 const uint32_t INVALID_PAGE_NUM = UINT32_MAX;
 
 // Common Node Header Layout
@@ -107,6 +116,61 @@ const uint32_t INTERNAL_NODE_CELL_SIZE =
     INTERNAL_NODE_KEY_SIZE + INTERNAL_NODE_CHILD_SIZE;
 const uint32_t INTERNAL_NODE_MAX_KEYS = 3;
 
+// Catalog Page layout (page 0)
+const uint32_t CATALOG_NUM_TABLES_SIZE = sizeof(uint32_t);
+const uint32_t CATALOG_NUM_TABLES_OFFSET = 0;
+const uint32_t CATALOG_HEADER_SIZE = CATALOG_NUM_TABLES_SIZE;
+
+const uint32_t TABLE_NAME_SIZE = 32;
+const uint32_t TABLE_ROOT_PAGE_SIZE = sizeof(uint32_t);
+const uint32_t CATALOG_ENTRY_SIZE = TABLE_NAME_SIZE + TABLE_ROOT_PAGE_SIZE;
+const uint32_t CATALOG_MAX_TABLES = 
+  (PAGE_SIZE - CATALOG_HEADER_SIZE) / CATALOG_ENTRY_SIZE; // 113 tables
+
+
+// ============================================================================
+// 1. CATALOG PAGE VIEW: Wraps page 0 to store (tableName -> rootPageNum)
+// ============================================================================
+
+class CatalogPage {
+  private:
+    uint8_t *data;
+  
+  public:
+    explicit CatalogPage(uint8_t *pageData): data(pageData) {}
+
+    void initialize() {
+      numTables() = 0;
+    }
+
+    uint32_t &numTables() {
+      return *reinterpret_cast<uint32_t *>(data + CATALOG_NUM_TABLES_OFFSET);
+    }
+
+    uint8_t *entry(uint32_t index) {
+      return data + CATALOG_HEADER_SIZE + (index * CATALOG_ENTRY_SIZE);
+    }
+
+    char *tableName(uint32_t index) {
+      return reinterpret_cast<char *>(entry(index));
+    }
+
+    uint32_t &tableRootPage(uint32_t index) {
+      return *reinterpret_cast<uint32_t *>(entry(index) + TABLE_NAME_SIZE);
+    }
+
+    void addEntry(const string &name, uint32_t rootPage) {
+      uint32_t index = numTables();
+      char *nameDest = tableName(index);
+      memset(nameDest, 0, TABLE_NAME_SIZE);
+      strncpy(nameDest, name.c_str(), TABLE_NAME_SIZE - 1);
+      tableRootPage(index) = rootPage;
+      numTables() += 1;
+    }
+
+};
+
+
 // ============================================================================
 // 1. ROW: Encapsulates row data and its binary serialization
 // ============================================================================
@@ -134,6 +198,7 @@ struct Row {
 
 struct Statement {
   StatementType type;
+  string tableName;
   Row row_to_insert;
 };
 
@@ -400,18 +465,9 @@ public:
   Pager *pager;
   uint32_t rootPageNum;
 
-  explicit Table(const char *filename) {
-    pager = new Pager(filename);
-    rootPageNum = 0;
+  explicit Table(Pager *p, uint32_t rootPage) : pager(p), rootPageNum(rootPage) {}
 
-    if (pager->getNumPages() == 0) {
-      LeafNode rootNode(pager->getPage(0));
-      rootNode.initialize();
-      rootNode.setRoot(true);
-    }
-  }
-
-  ~Table() { delete pager; }
+  ~Table() = default; 
 
   Cursor start() {
     Cursor cursor = find(0);
@@ -775,9 +831,26 @@ public:
     parent.rightChild() = tempChildren[parent.numKeys()];
 
     if (parent.isRoot() && parent.numKeys() == 0) {
-      rootPageNum = parent.rightChild();
-      Node newRoot(pager->getPage(rootPageNum));
+      uint32_t survivingChildPageNum = parent.rightChild();
+      uint8_t *survivingChildPage = pager->getPage(survivingChildPageNum);
+      uint8_t *rootPage = pager->getPage(rootPageNum);
+
+      // copy the surviving child directly into the rootPageNum
+      memcpy(rootPage, survivingChildPage, PAGE_SIZE);
+      Node newRoot(rootPage);
       newRoot.setRoot(true);
+
+      // if the tree shrank from height 3 -> 2, reparent the new root's children
+      if(newRoot.getType() == NodeType::NODE_INTERNAL) {
+        InternalNode newRootInternal(rootPage);
+        for(uint32_t i = 0; i < newRootInternal.numKeys(); i++) {
+          Node child(pager->getPage(newRootInternal.child(i)));
+          child.parent() = rootPageNum;
+        }
+
+        Node rChild(pager->getPage(newRootInternal.rightChild()));
+        rChild.parent() = rootPageNum;
+      }
     } else if (!parent.isRoot() && parent.numKeys() < INTERNAL_NODE_MAX_KEYS / 2) {
       cout << "Uh :)" << endl;
     }
@@ -933,6 +1006,89 @@ inline void Cursor::splitAndInsert(uint32_t key, const Row &row) {
 }
 
 // ============================================================================
+// 5. DATABASE CLASS: Owns Pager, manages Page 0 Catalog & all Tables
+// ============================================================================
+class Database {
+  private:
+    Pager *pager;
+    unordered_map<string, Table *> tables;
+
+  public:
+    explicit Database(const char *filename) {
+      pager = new Pager(filename);
+
+      if(pager->getNumPages() == 0) {
+        // Brand new DB file: reserve pager 0 as an empty system catalog
+        // calling getPage(0) automatically bumps pager->numPages to 1
+        CatalogPage catalog(pager->getPage(0));
+        catalog.initialize();
+      } else {
+        CatalogPage catalog(pager->getPage(0));
+        uint32_t count = catalog.numTables();
+        for(uint32_t i = 0; i < count; i++) {
+          string name(catalog.tableName(i));
+          uint32_t rootPage = catalog.tableRootPage(i);
+          tables[name] = new Table(pager, rootPage);
+        }
+      }
+    }
+
+    ~Database() {
+      for(auto &pair : tables) {
+        delete pair.second;
+      }
+      // flush page 0 + all table pages to disk cleanly
+      delete pager;
+    }
+
+    Table *getTable(const string &name) {
+      auto it = tables.find(name);
+      if(it == tables.end()) {
+        return nullptr;
+      }
+      return it->second;
+    }
+
+    bool createTable(const string &name) {
+      if(tables.find(name) != tables.end()) {
+        return false; // duplicate table name
+      }
+
+      CatalogPage catalog(pager->getPage(0));
+      if(catalog.numTables() == CATALOG_MAX_TABLES) {
+        cout << "\nError: Catalog full (max " << CATALOG_MAX_TABLES
+             << " tables)." << endl;
+             return false;
+      }
+
+      // Allocate a new page for this table's root and initialize it
+      // as a LeafNode
+      uint32_t rootPageNum = pager->getUnusedPageNum();
+      LeafNode rootNode(pager->getPage(rootPageNum));
+      rootNode.initialize();
+      rootNode.setRoot(true);
+
+      // Add new table's info to Catalog and in-memory map
+      catalog.addEntry(name, rootPageNum);
+      tables[name] = new Table(pager, rootPageNum);
+      return true;
+    }
+
+    void printTables() {
+      if(tables.empty()) {
+        cout << "\nNo tables in database." << endl;
+        return;
+      }
+      cout << "\nTables:\n";
+      for(const auto &pair: tables) {
+        cout << "- " << pair.first << " (root page " << pair.second->rootPageNum
+             << ")" << endl;
+      }
+    }
+};
+
+
+// ============================================================================
 // REPL & EXECUTION FUNCTIONS
 // ============================================================================
 void printPrompt() { cout << "^_^ : "; }
@@ -943,16 +1099,33 @@ void readInputBuffer(string &inputBuffer) {
   }
 }
 
-MetaCommandResult doMetaCommand(string &inputBuffer, Table *table) {
-  if (inputBuffer == ".exit") {
-    delete table;
+MetaCommandResult doMetaCommand(string &inputBuffer, Database *db) {
+  stringstream ss(inputBuffer);
+  string command;
+  ss >> command;
+
+  if (command == ".exit") {
+    delete db;
     cout << "Exiting...\nMeowwww angyyyyy!\n😾😾😾😾😾\n";
     exit(EXIT_SUCCESS);
-  } else if (inputBuffer == ".btree") {
-    cout << "Tree: \n";
+  } else if (command == ".tables") {
+    db->printTables();
+    return MetaCommandResult::META_COMMAND_SUCCESS;
+  } else if (command == ".btree") {
+    string tableName;
+    if(!(ss >> tableName)) {
+      cout << "\nUsage: .btree <table_name>" << endl;
+      return MetaCommandResult::META_COMMAND_SUCCESS;
+    }
+    Table *table = db->getTable(tableName);
+    if(table == nullptr) {
+      cout << "\nError: Table '" << tableName << "' not found" << endl;
+      return MetaCommandResult::META_COMMAND_SUCCESS;
+    }
+    cout << "Tree (" << tableName << "):\n";
     table->printTree(table->rootPageNum, 0);
     return MetaCommandResult::META_COMMAND_SUCCESS;
-  } else if (inputBuffer == ".constants") {
+  } else if (command == ".constants") {
     cout << "Constants: \n";
     cout << "ROW_SIZE: " << ROW_SIZE << endl;
     cout << "COMMON_NODE_HEADER_SIZE: " << COMMON_NODE_HEADER_SIZE << endl;
@@ -960,6 +1133,7 @@ MetaCommandResult doMetaCommand(string &inputBuffer, Table *table) {
     cout << "LEAF_NODE_CELL_SIZE: " << LEAF_NODE_CELL_SIZE << endl;
     cout << "LEAF_NODE_SPACE_FOR_CELLS: " << LEAF_NODE_SPACE_FOR_CELLS << endl;
     cout << "LEAF_NODE_MAX_CELLS: " << LEAF_NODE_MAX_CELLS << endl;
+    cout << "CATALOG_MAX_TABLES: " << CATALOG_MAX_TABLES << endl;
     return MetaCommandResult::META_COMMAND_SUCCESS;
   } else {
     return MetaCommandResult::META_COMMAND_UNRECOGNIZED_COMMAND;
@@ -971,65 +1145,60 @@ PrepareResult prepareStatement(string inputBuffer, Statement *statement) {
   stringstream ss(inputBuffer);
   ss >> command;
 
-  if (command == "insert") {
-    statement->type = StatementType::STATEMENT_INSERT;
-    int id;
-    string usernameStr, emailStr;
-    if (ss >> id >> usernameStr >> emailStr) {
-      if (usernameStr.length() >= COLUMN_USERNAME_SIZE) {
+  if (command == "create") {
+    string subCommand, tableName;
+    if ((ss >> subCommand >> tableName) && subCommand == "table") {
+      if (tableName.length() >= TABLE_NAME_SIZE) {
         return PrepareResult::PREPARE_STRING_TOO_LONG;
       }
-      if (emailStr.length() >= COLUMN_EMAIL_SIZE) {
+      statement->type = StatementType::STATEMENT_CREATE_TABLE;
+      statement->tableName = tableName;
+      return PrepareResult::PREPARE_SUCCESS;
+    }
+    return PrepareResult::PREPARE_SYNTAX_ERROR;
+  } else if (command == "insert" || command == "update") {
+    statement->type = (command == "insert") ? StatementType::STATEMENT_INSERT
+                                            : StatementType::STATEMENT_UPDATE;
+    string tableName, usernameStr, emailStr;
+    int id;
+    if (ss >> tableName >> id >> usernameStr >> emailStr) {
+      if (tableName.length() >= TABLE_NAME_SIZE ||
+          usernameStr.length() >= COLUMN_USERNAME_SIZE ||
+          emailStr.length() >= COLUMN_EMAIL_SIZE) {
         return PrepareResult::PREPARE_STRING_TOO_LONG;
       }
       if (id < 0) {
         return PrepareResult::PREPARE_NEGATIVE_ID;
       }
 
+      statement->tableName = tableName;
       statement->row_to_insert.id = static_cast<uint32_t>(id);
       strcpy(statement->row_to_insert.username, usernameStr.c_str());
       strcpy(statement->row_to_insert.email, emailStr.c_str());
       return PrepareResult::PREPARE_SUCCESS;
-    } else {
-      return PrepareResult::PREPARE_SYNTAX_ERROR;
     }
+    return PrepareResult::PREPARE_SYNTAX_ERROR;
   } else if (command == "select") {
-    statement->type = StatementType::STATEMENT_SELECT;
-    return PrepareResult::PREPARE_SUCCESS;
-  } else if (command == "update") {
-    statement->type = StatementType::STATEMENT_UPDATE;
+    string tableName;
+    if (ss >> tableName) {
+      statement->type = StatementType::STATEMENT_SELECT;
+      statement->tableName = tableName;
+      return PrepareResult::PREPARE_SUCCESS;
+    }
+    return PrepareResult::PREPARE_SYNTAX_ERROR;
+  } else if (command == "delete") {
+    string tableName;
     int id;
-    string usernameStr, emailStr;
-    if (ss >> id >> usernameStr >> emailStr) {
-      if(usernameStr.length() >= COLUMN_USERNAME_SIZE) {
-        return PrepareResult::PREPARE_STRING_TOO_LONG;
-      }
-      if (emailStr.length() >= COLUMN_EMAIL_SIZE) {
-        return PrepareResult::PREPARE_STRING_TOO_LONG;
-      }
+    if (ss >> tableName >> id) {
       if (id < 0) {
         return PrepareResult::PREPARE_NEGATIVE_ID;
       }
-
-      statement->row_to_insert.id = static_cast<uint32_t>(id);
-      strcpy(statement->row_to_insert.username, usernameStr.c_str());
-      strcpy(statement->row_to_insert.email, emailStr.c_str());
-      return PrepareResult::PREPARE_SUCCESS;
-    } else {
-      return PrepareResult::PREPARE_SYNTAX_ERROR;
-    }
-  } else if (command == "delete") {
-    statement->type = StatementType::STATEMENT_DELETE;
-    int id;
-    if(ss >> id) {
-      if(id < 0) {
-        return PrepareResult::PREPARE_NEGATIVE_ID;
-      }
+      statement->type = StatementType::STATEMENT_DELETE;
+      statement->tableName = tableName;
       statement->row_to_insert.id = static_cast<uint32_t>(id);
       return PrepareResult::PREPARE_SUCCESS;
-    } else {
-      return PrepareResult::PREPARE_SYNTAX_ERROR;
     }
+    return PrepareResult::PREPARE_SYNTAX_ERROR;
   }
 
   return PrepareResult::PREPARE_UNRECOGNIZED_STATEMENT;
@@ -1100,7 +1269,20 @@ ExecuteResult executeDelete(Statement *statement, Table *table) {
   return ExecuteResult::EXECUTE_KEY_NOT_FOUND;
 }
 
-ExecuteResult executeStatement(Statement *statement, Table *table) {
+ExecuteResult executeStatement(Statement *statement, Database *db) {
+  if(statement->type == StatementType::STATEMENT_CREATE_TABLE) {
+    if(!db->createTable(statement->tableName)) {
+      return ExecuteResult::EXECUTE_TABLE_ALREADY_EXISTS;
+    }
+    cout << "\nTable '" << statement->tableName << "' created successfully!"
+         << endl;
+    return ExecuteResult::EXECUTE_SUCCESS;
+  }
+
+  Table *table = db->getTable(statement->tableName);
+  if(table == nullptr) {
+    return ExecuteResult::EXECUTE_TABLE_NOT_FOUND;
+  }
   switch (statement->type) {
   case StatementType::STATEMENT_INSERT:
     return executeInsert(statement, table);
@@ -1125,7 +1307,7 @@ int main(int argc, char *argv[]) {
   }
 
   const char *filename = argv[1];
-  Table *table = new Table(filename);
+  Database*db = new Database(filename);
   string inputBuffer = "";
 
   while (true) {
@@ -1137,7 +1319,7 @@ int main(int argc, char *argv[]) {
       continue;
 
     if (inputBuffer[0] == '.') {
-      switch (doMetaCommand(inputBuffer, table)) {
+      switch (doMetaCommand(inputBuffer, db)) {
       case (MetaCommandResult::META_COMMAND_SUCCESS):
         continue;
       case (MetaCommandResult::META_COMMAND_UNRECOGNIZED_COMMAND):
@@ -1165,7 +1347,7 @@ int main(int argc, char *argv[]) {
       continue;
     }
 
-    switch (executeStatement(&statement, table)) {
+    switch (executeStatement(&statement, db)) {
     case ExecuteResult::EXECUTE_SUCCESS:
       break;
     case ExecuteResult::EXECUTE_DUPLICATE_KEY:
@@ -1180,9 +1362,12 @@ int main(int argc, char *argv[]) {
     case ExecuteResult::EXECUTE_KEY_NOT_FOUND:
       cout << "\nError: Key not found.\n";
       break;
+    case ExecuteResult::EXECUTE_TABLE_NOT_FOUND:
+      cout << "\nError: Table '" << statement.tableName << "' not found.\n";
+      break;
+    case ExecuteResult::EXECUTE_TABLE_ALREADY_EXISTS:
+      cout << "\nError: Table '" << statement.tableName << "' already exists.\n";
+      break;
     }
   }
-
-  delete table;
-  return 0;
 }
